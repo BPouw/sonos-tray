@@ -65,6 +65,14 @@ Requires Windows 10/11 with .NET Framework 4.x (built in).
 
 ## Debugging
 
+The app writes a log to `%LOCALAPPDATA%\SonosTray\sonos-tray.log`. It records:
+
+- the start of each run
+- every step of PC audio connect and disconnect, with device states, timings and Windows result codes
+- failed speaker actions
+
+At 512 KB it rolls over to `sonos-tray.log.old`.
+
 ```powershell
 & .\bin\SonosTray.exe --render "$env:TEMP\sonos.png" dark   # or: light
 ```

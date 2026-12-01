@@ -35,7 +35,7 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Sonos Tray")]
 [assembly: AssemblyProduct("Sonos Tray")]
-[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
 
 namespace SonosTray
 {
@@ -479,6 +479,32 @@ namespace SonosTray
                 g.DrawImage(src, new Rectangle(0, 0, size, size), new Rectangle((src.Width - s) / 2, (src.Height - s) / 2, s, s), GraphicsUnit.Pixel);
             }
             return bmp;
+        }
+    }
+
+    // Plain-text log next to the exe (sonos-tray.log). Rolls over to sonos-tray.log.old at 512 KB.
+    static class Log
+    {
+        static readonly string LogPath = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "sonos-tray.log");
+        static readonly object gate = new object();
+
+        public static void Write(string message)
+        {
+            try
+            {
+                lock (gate)
+                {
+                    var fi = new FileInfo(LogPath);
+                    if (fi.Exists && fi.Length > 512 * 1024)
+                    {
+                        string old = LogPath + ".old";
+                        if (File.Exists(old)) File.Delete(old);
+                        File.Move(LogPath, old);
+                    }
+                    File.AppendAllText(LogPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  " + message + "\r\n");
+                }
+            }
+            catch { }
         }
     }
 
@@ -943,22 +969,46 @@ namespace SonosTray
 
         public static bool IsConnected(string endpointId) { return State(Enumerator(), endpointId) == StateActive; }
 
+        static string StateName(uint s)
+        {
+            switch (s)
+            {
+                case 1: return "active";
+                case 2: return "disabled";
+                case 4: return "not present";
+                case 8: return "unplugged (disconnected)";
+                default: return "unknown (" + s + ")";
+            }
+        }
+
+        static string Hr(int hr) { return "0x" + hr.ToString("X8"); }
+
+        // Polls until the output is (or is no longer) active. Returns true if it got there in time.
+        static bool WaitFor(IMMDeviceEnumerator en, string endpointId, bool active, int timeoutMs)
+        {
+            var sw = Stopwatch.StartNew();
+            while ((State(en, endpointId) == StateActive) != active)
+            {
+                if (sw.ElapsedMilliseconds > timeoutMs) return false;
+                Thread.Sleep(200);
+            }
+            Log.Write("PC audio:   output became " + (active ? "active" : "inactive") + " after " + sw.ElapsedMilliseconds + " ms");
+            return true;
+        }
+
         public static void Connect(string endpointId)
         {
             IMMDeviceEnumerator en = Enumerator();
             string[] previous = new[] { 0, 1, 2 }.Select(role => DefaultId(en, role) ?? "").ToArray();
+            Log.Write("PC audio: connect. Speaker output is " + StateName(State(en, endpointId)) +
+                      "; current default outputs (console/multimedia/communications): " + string.Join(" / ", previous));
             if (!previous.Contains(endpointId)) File.WriteAllLines(RestorePath, previous);
 
             if (State(en, endpointId) != StateActive)
             {
-                SendBluetoothRequest(en, endpointId, ReconnectId);
-                var sw = Stopwatch.StartNew();
-                while (State(en, endpointId) != StateActive)
-                {
-                    if (sw.ElapsedMilliseconds > 15000)
-                        throw new Exception("The speaker didn't connect over Bluetooth. Is it switched on and not connected to another device?");
-                    Thread.Sleep(250);
-                }
+                SendBluetoothRequest(en, endpointId, ReconnectId, "reconnect");
+                if (!WaitFor(en, endpointId, true, 15000))
+                    throw new Exception("The speaker didn't connect over Bluetooth. Is it switched on and not connected to another device?");
             }
             SetDefault(endpointId);
         }
@@ -966,6 +1016,7 @@ namespace SonosTray
         public static void Disconnect(string endpointId)
         {
             IMMDeviceEnumerator en = Enumerator();
+            Log.Write("PC audio: disconnect. Speaker output is " + StateName(State(en, endpointId)));
             if (File.Exists(RestorePath))
             {
                 string[] previous = File.ReadAllLines(RestorePath);
@@ -973,22 +1024,32 @@ namespace SonosTray
                 for (int role = 0; role < 3 && role < previous.Length; role++)
                 {
                     string id = previous[role];
-                    if (id.Length > 0 && id != endpointId && State(en, id) == StateActive) policy.SetDefaultEndpoint(id, role);
+                    if (id.Length == 0 || id == endpointId) continue;
+                    if (State(en, id) != StateActive) { Log.Write("PC audio:   previous output for role " + role + " is no longer available: " + id); continue; }
+                    Log.Write("PC audio:   restore default for role " + role + " -> " + id + ": " + Hr(policy.SetDefaultEndpoint(id, role)));
                 }
                 try { File.Delete(RestorePath); } catch { }
             }
-            SendBluetoothRequest(en, endpointId, DisconnectId);
-            var sw = Stopwatch.StartNew();
-            while (State(en, endpointId) == StateActive && sw.ElapsedMilliseconds < 5000) Thread.Sleep(200);
+            else Log.Write("PC audio:   no saved previous output; Windows will pick one");
+
+            // Ask the driver to disconnect; if the output is still up after a while, ask once more.
+            for (int attempt = 1; attempt <= 2; attempt++)
+            {
+                SendBluetoothRequest(en, endpointId, DisconnectId, "disconnect (attempt " + attempt + ")");
+                if (WaitFor(en, endpointId, false, 8000)) return;
+                Log.Write("PC audio:   still connected after 8 s");
+            }
+            throw new Exception("Windows didn't disconnect the speaker. You can disconnect it in Settings > Bluetooth & devices.");
         }
 
         static void SetDefault(string endpointId)
         {
             var policy = (IPolicyConfig)new PolicyConfigClientCom();
-            for (int role = 0; role < 3; role++) policy.SetDefaultEndpoint(endpointId, role); // console, multimedia, communications
+            for (int role = 0; role < 3; role++) // console, multimedia, communications
+                Log.Write("PC audio:   set default for role " + role + ": " + Hr(policy.SetDefaultEndpoint(endpointId, role)));
         }
 
-        static void SendBluetoothRequest(IMMDeviceEnumerator en, string endpointId, uint request)
+        static void SendBluetoothRequest(IMMDeviceEnumerator en, string endpointId, uint request, string label)
         {
             IMMDevice output, driver;
             if (en.GetDevice(endpointId, out output) != 0 || output == null) throw new Exception("Couldn't find the speaker's audio output.");
@@ -1001,7 +1062,8 @@ namespace SonosTray
             var request_ = new KsPropertyRequest { Set = BtAudioSet, Id = request, Flags = KsTypeGet };
             uint returned;
             // The result code isn't reliable for these one-shot requests; callers check the device state instead.
-            ((IKsControl)o).KsProperty(ref request_, (uint)Marshal.SizeOf(typeof(KsPropertyRequest)), IntPtr.Zero, 0, out returned);
+            int hr = ((IKsControl)o).KsProperty(ref request_, (uint)Marshal.SizeOf(typeof(KsPropertyRequest)), IntPtr.Zero, 0, out returned);
+            Log.Write("PC audio:   Bluetooth " + label + " request sent to " + driverId + ": " + Hr(hr));
         }
 
         // Diagnostics: every audio output with its state and driver, read-only.
@@ -2177,6 +2239,7 @@ namespace SonosTray
                 try { a(); }
                 catch (Exception ex)
                 {
+                    Log.Write("Speaker action failed: " + ex.GetType().Name + ": " + ex.Message);
                     string msg = Sonos.Friendly(ex);
                     RunOnUi(() => { popup.ResetLayout(); ShowError(msg); });
                 }
@@ -2195,20 +2258,36 @@ namespace SonosTray
             ThreadPool.QueueUserWorkItem(delegate
             {
                 string error = null;
+                Log.Write("PC audio: " + (connect ? "connect" : "disconnect") + " requested from the panel");
                 try
                 {
                     if (connect) PcAudio.Connect(endpointId);
                     else PcAudio.Disconnect(endpointId);
                 }
-                catch (Exception ex) { error = ex.Message; }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                    Log.Write("PC audio: failed: " + ex.GetType().Name + ": " + ex.Message);
+                }
                 bool connected = false;
                 try { connected = PcAudio.IsConnected(endpointId); } catch { }
+                Log.Write("PC audio: done, speaker output is now " + (connected ? "connected" : "disconnected"));
                 RunOnUi(() =>
                 {
                     popup.PcAudioDone(endpointId, connected);
                     if (error != null) ShowError(error);
                 });
                 RequestRefresh();
+
+                // Catch the speaker reconnecting by itself shortly after a disconnect.
+                if (!connect)
+                {
+                    Thread.Sleep(4000);
+                    bool again = false;
+                    try { again = PcAudio.IsConnected(endpointId); } catch { }
+                    Log.Write("PC audio: 4 s after disconnect the speaker output is " + (again ? "CONNECTED AGAIN" : "still disconnected"));
+                    if (again) RequestRefresh();
+                }
             });
         }
 
@@ -2324,6 +2403,7 @@ namespace SonosTray
             using (new Mutex(true, @"Local\SonosTray", out createdNew))
             {
                 if (!createdNew) return; // already running
+                Log.Write("Sonos Tray " + Assembly.GetExecutingAssembly().GetName().Version + " started from " + Application.ExecutablePath);
                 Theme.Load(null);
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
                 Application.Run(new TrayApp());

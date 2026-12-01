@@ -4,3 +4,5 @@ bin/
 # written at runtime: IP addresses of the speakers on the local network
 speakers.txt
 pc-audio-restore.txt
+*.log
+*.log.old
