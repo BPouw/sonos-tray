@@ -1,0 +1,5 @@
+bin/
+*.exe
+*.pdb
+# written at runtime: IP addresses of the speakers on the local network
+speakers.txt
