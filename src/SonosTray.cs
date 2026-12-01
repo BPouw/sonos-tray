@@ -820,6 +820,40 @@ namespace SonosTray
         [PreserveSig] int GetDeviceIdConnectedTo([MarshalAs(UnmanagedType.LPWStr)] out string id);
     }
 
+    // Audio sessions: used to see which apps are still playing on an output.
+    [ComImport, Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioSessionManager2
+    {
+        [PreserveSig] int GetAudioSessionControl(IntPtr sessionGuid, uint flags, out IntPtr control);
+        [PreserveSig] int GetSimpleAudioVolume(IntPtr sessionGuid, uint flags, out IntPtr volume);
+        [PreserveSig] int GetSessionEnumerator(out IAudioSessionEnumerator sessions);
+    }
+
+    [ComImport, Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioSessionEnumerator
+    {
+        [PreserveSig] int GetCount(out int count);
+        [PreserveSig] int GetSession(int index, out IAudioSessionControl2 session);
+    }
+
+    // IAudioSessionControl2, with the IAudioSessionControl methods first to keep the vtable order.
+    [ComImport, Guid("bfb7ff88-7239-4fc9-8fa2-07c950be9c6d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioSessionControl2
+    {
+        [PreserveSig] int GetState(out int state);
+        [PreserveSig] int GetDisplayName(out IntPtr name);
+        [PreserveSig] int SetDisplayName(IntPtr name, IntPtr context);
+        [PreserveSig] int GetIconPath(out IntPtr path);
+        [PreserveSig] int SetIconPath(IntPtr path, IntPtr context);
+        [PreserveSig] int GetGroupingParam(out Guid param);
+        [PreserveSig] int SetGroupingParam(IntPtr param, IntPtr context);
+        [PreserveSig] int RegisterAudioSessionNotification(IntPtr client);
+        [PreserveSig] int UnregisterAudioSessionNotification(IntPtr client);
+        [PreserveSig] int GetSessionIdentifier(out IntPtr id);
+        [PreserveSig] int GetSessionInstanceIdentifier(out IntPtr id);
+        [PreserveSig] int GetProcessId(out uint pid);
+    }
+
     [ComImport, Guid("28F54685-06FD-11D2-B27A-00A0C9223196"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IKsControl
     {
@@ -1032,14 +1066,72 @@ namespace SonosTray
             }
             else Log.Write("PC audio:   no saved previous output; Windows will pick one");
 
+            // Apps that were playing move to the restored output a moment later. Disconnecting while a
+            // stream is still open on the speaker makes the driver stall for ~10 s and then ignore the request.
+            WaitForStreamsToLeave(en, endpointId, 3000);
+
             // Ask the driver to disconnect; if the output is still up after a while, ask once more.
-            for (int attempt = 1; attempt <= 2; attempt++)
+            int[] waits = { 4000, 8000 };
+            for (int attempt = 1; attempt <= waits.Length; attempt++)
             {
                 SendBluetoothRequest(en, endpointId, DisconnectId, "disconnect (attempt " + attempt + ")");
-                if (WaitFor(en, endpointId, false, 8000)) return;
-                Log.Write("PC audio:   still connected after 8 s");
+                if (WaitFor(en, endpointId, false, waits[attempt - 1])) return;
+                Log.Write("PC audio:   still connected after " + waits[attempt - 1] / 1000 + " s");
+                WaitForStreamsToLeave(en, endpointId, 2000);
             }
             throw new Exception("Windows didn't disconnect the speaker. You can disconnect it in Settings > Bluetooth & devices.");
+        }
+
+        // Process IDs of the apps with an active (playing) audio stream on an output.
+        static List<uint> PlayingApps(IMMDeviceEnumerator en, string endpointId)
+        {
+            var pids = new List<uint>();
+            IMMDevice d;
+            if (en.GetDevice(endpointId, out d) != 0 || d == null) return pids;
+            object o;
+            Guid iid = typeof(IAudioSessionManager2).GUID;
+            if (d.Activate(ref iid, ClsCtxAll, IntPtr.Zero, out o) != 0 || o == null) return pids;
+            IAudioSessionEnumerator sessions;
+            int count;
+            if (((IAudioSessionManager2)o).GetSessionEnumerator(out sessions) != 0 || sessions == null) return pids;
+            if (sessions.GetCount(out count) != 0) return pids;
+            for (int i = 0; i < count; i++)
+            {
+                IAudioSessionControl2 s;
+                int state;
+                uint pid;
+                if (sessions.GetSession(i, out s) != 0 || s == null) continue;
+                if (s.GetState(out state) != 0 || state != 1) continue; // AudioSessionStateActive
+                pids.Add(s.GetProcessId(out pid) == 0 ? pid : 0);
+            }
+            return pids;
+        }
+
+        static string AppNames(List<uint> pids)
+        {
+            return string.Join(", ", pids.Select(pid =>
+            {
+                try { return Process.GetProcessById((int)pid).ProcessName + " (" + pid + ")"; }
+                catch { return pid.ToString(); }
+            }));
+        }
+
+        static void WaitForStreamsToLeave(IMMDeviceEnumerator en, string endpointId, int timeoutMs)
+        {
+            var sw = Stopwatch.StartNew();
+            List<uint> playing;
+            try { playing = PlayingApps(en, endpointId); }
+            catch (Exception ex) { Log.Write("PC audio:   couldn't list audio streams: " + ex.Message); return; }
+            if (playing.Count == 0) { Log.Write("PC audio:   nothing playing on the speaker"); return; }
+            Log.Write("PC audio:   still playing on the speaker: " + AppNames(playing));
+            while (playing.Count > 0 && sw.ElapsedMilliseconds < timeoutMs)
+            {
+                Thread.Sleep(100);
+                try { playing = PlayingApps(en, endpointId); } catch { break; }
+            }
+            Log.Write(playing.Count == 0
+                ? "PC audio:   streams moved off the speaker after " + sw.ElapsedMilliseconds + " ms"
+                : "PC audio:   after " + sw.ElapsedMilliseconds + " ms still playing on the speaker: " + AppNames(playing) + "; disconnecting anyway");
         }
 
         static void SetDefault(string endpointId)
@@ -1062,8 +1154,9 @@ namespace SonosTray
             var request_ = new KsPropertyRequest { Set = BtAudioSet, Id = request, Flags = KsTypeGet };
             uint returned;
             // The result code isn't reliable for these one-shot requests; callers check the device state instead.
+            var sw = Stopwatch.StartNew();
             int hr = ((IKsControl)o).KsProperty(ref request_, (uint)Marshal.SizeOf(typeof(KsPropertyRequest)), IntPtr.Zero, 0, out returned);
-            Log.Write("PC audio:   Bluetooth " + label + " request sent to " + driverId + ": " + Hr(hr));
+            Log.Write("PC audio:   Bluetooth " + label + " request sent to " + driverId + ": " + Hr(hr) + ", driver took " + sw.ElapsedMilliseconds + " ms");
         }
 
         // Diagnostics: every audio output with its state and driver, read-only.
@@ -1079,7 +1172,8 @@ namespace SonosTray
                 d.GetId(out id);
                 d.GetState(out state);
                 string driver = ConnectedDeviceId(d);
-                sb.AppendLine(FriendlyName(d) + " | state=" + state + " | bluetooth=" + IsBluetooth(driver) + " | id=" + id + " | driver=" + driver);
+                string playing = state == StateActive ? AppNames(PlayingApps(en, id)) : "";
+                sb.AppendLine(FriendlyName(d) + " | state=" + state + " | bluetooth=" + IsBluetooth(driver) + " | playing=" + playing + " | id=" + id + " | driver=" + driver);
             }
             return sb.ToString();
         }
@@ -2253,8 +2347,11 @@ namespace SonosTray
 
         // Bluetooth connect/disconnect can take several seconds, so it runs on its own thread
         // rather than holding up speaker commands.
+        int pcAudioRequests; // bumped on every toggle, so a stale follow-up check can tell it was overtaken
+
         public void SetPcAudio(string endpointId, bool connect)
         {
+            int request = Interlocked.Increment(ref pcAudioRequests);
             ThreadPool.QueueUserWorkItem(delegate
             {
                 string error = null;
@@ -2283,6 +2380,7 @@ namespace SonosTray
                 if (!connect)
                 {
                     Thread.Sleep(4000);
+                    if (Volatile.Read(ref pcAudioRequests) != request) return; // toggled again since
                     bool again = false;
                     try { again = PcAudio.IsConnected(endpointId); } catch { }
                     Log.Write("PC audio: 4 s after disconnect the speaker output is " + (again ? "CONNECTED AGAIN" : "still disconnected"));

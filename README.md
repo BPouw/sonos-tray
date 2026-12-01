@@ -60,6 +60,7 @@ To uninstall:
   - The Bluetooth audio driver's one-shot reconnect/disconnect request (`KSPROPSETID_BtAudio`) connects and disconnects it. This is what the Connect button in Windows' Bluetooth settings does.
   - `IPolicyConfig` switches the default output, the same way the Windows sound settings do.
   - The previous default outputs are saved to `pc-audio-restore.txt` and restored on disconnect.
+  - Before disconnecting, it waits (up to 3 s) for playing apps to move off the speaker. Disconnecting while a stream is still open makes the Bluetooth driver stall for about 10 s and then ignore the request.
 
 Requires Windows 10/11 with .NET Framework 4.x (built in).
 
@@ -83,4 +84,4 @@ This draws the panel off-screen to a PNG, and writes the fetch timings and the p
 & .\bin\SonosTray.exe --audio-info "$env:TEMP\audio.txt"
 ```
 
-This lists every audio output with its state, its driver, and whether it's Bluetooth. It only reads and changes nothing.
+This lists every audio output with its state, its driver, whether it's Bluetooth, and which apps are playing on it. It only reads and changes nothing.
