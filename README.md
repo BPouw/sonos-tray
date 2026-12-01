@@ -13,6 +13,10 @@ It is a single ~80 KB executable built from one C# file with the compiler that a
   - Mute by clicking the speaker icon. Moving a muted slider unmutes it.
   - Linked groups have a group slider plus one slider per speaker. Moving the group slider scales the speakers proportionally, and their sliders follow live.
   - **Match volumes** appears when the speakers in a group are at different levels.
+  - **Play PC audio** switch on Bluetooth-capable speakers that are paired with the PC, such as the Era 100.
+    - Turning it on connects the speaker over Bluetooth and makes it the PC's sound output.
+    - Turning it off disconnects and puts the previous output back.
+    - The speaker has to be paired once in Windows' Bluetooth settings.
   - **Link speakers / Unlink speakers**.
 - **Middle-click** the icon to play or pause.
 - **Right-click** the icon to link or unlink, toggle Start with Windows, find speakers again, or exit.
@@ -51,6 +55,11 @@ To uninstall:
   - `GroupRenderingControl` for group volume and mute
 - **Threading:** all speaker calls run in order on one background thread, so the UI never blocks. Slider movements are batched every 50 ms, and only one send is in flight at a time.
 - **Album art:** fetched in the background and cached as small thumbnails.
+- **PC audio over Bluetooth:**
+  - The Core Audio API finds the speaker's Bluetooth output. It's matched to the Sonos speaker by hardware address, with the room name as a fallback.
+  - The Bluetooth audio driver's one-shot reconnect/disconnect request (`KSPROPSETID_BtAudio`) connects and disconnects it. This is what the Connect button in Windows' Bluetooth settings does.
+  - `IPolicyConfig` switches the default output, the same way the Windows sound settings do.
+  - The previous default outputs are saved to `pc-audio-restore.txt` and restored on disconnect.
 
 Requires Windows 10/11 with .NET Framework 4.x (built in).
 
@@ -61,3 +70,9 @@ Requires Windows 10/11 with .NET Framework 4.x (built in).
 ```
 
 This draws the panel off-screen to a PNG, and writes the fetch timings and the parsed now-playing state next to it.
+
+```powershell
+& .\bin\SonosTray.exe --audio-info "$env:TEMP\audio.txt"
+```
+
+This lists every audio output with its state, its driver, and whether it's Bluetooth. It only reads and changes nothing.

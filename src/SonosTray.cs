@@ -59,6 +59,7 @@ namespace SonosTray
         // Now playing
         public string Source = "none"; // music | radio | tv | linein | none
         public string Title = "", Subtitle = "", ArtUrl = "";
+        public bool PcAudio; // the group's lead speaker is playing this PC's sound over Bluetooth
 
         public string Name
         {
@@ -77,14 +78,17 @@ namespace SonosTray
     class SonosState
     {
         public List<Group> Groups = new List<Group>();
+        // Speakers this PC can play through over Bluetooth, by speaker UUID.
+        public Dictionary<string, PcAudioInfo> PcAudio = new Dictionary<string, PcAudioInfo>();
         public int SpeakerCount { get { return Groups.Sum(g => g.Members.Count); } }
-        // Changes only when the group layout changes (not on volume/playback changes).
+        // Changes only when the layout changes (groups, or which speakers have Bluetooth), not on volume/playback.
         public string Signature
         {
             get
             {
                 return string.Join("|", Groups.Select(g => g.Coordinator.Uuid + ":" +
-                    string.Join(",", g.Members.Select(m => m.Uuid + "=" + m.Name))));
+                    string.Join(",", g.Members.Select(m => m.Uuid + "=" + m.Name)))) +
+                    "|pc:" + string.Join(",", PcAudio.Keys.OrderBy(k => k));
             }
         }
     }
@@ -650,7 +654,12 @@ namespace SonosTray
     static class Glyphs
     {
         public const string Play = "\uE768", Pause = "\uE769", Prev = "\uE892", Next = "\uE893", More = "\uE712", Link = "\uE71B";
-        public const string Music = "\uE8D6", Tv = "\uE7F4", Muted = "\uE74F", Check = "\uE73E";
+        public const string Music = "\uE8D6", Tv = "\uE7F4", Muted = "\uE74F", Check = "\uE73E", Bluetooth = "\uE702";
+
+        public static string ForSource(string source)
+        {
+            return source == "tv" ? Tv : source == "pc" ? Bluetooth : Music;
+        }
 
         public static string Volume(bool muted, int v)
         {
@@ -693,6 +702,327 @@ namespace SonosTray
         }
     }
 
+    // ================================================================== PC audio over Bluetooth
+    //
+    // Uses three Windows mechanisms:
+    //  - the Core Audio API (MMDevice) to find the speaker's Bluetooth audio output and its state;
+    //  - the Bluetooth audio driver's "one-shot reconnect / disconnect" request (KSPROPSETID_BtAudio),
+    //    which is what the Connect / Disconnect buttons in Windows' Bluetooth settings do;
+    //  - IPolicyConfig, the (undocumented but long-stable) interface the Windows sound settings use to
+    //    change the default output device.
+    // The speaker has to be paired with the PC once, in Windows' Bluetooth settings.
+
+    class PcAudioInfo
+    {
+        public string EndpointId, Name, DriverId;
+        public bool Connected, IsDefault;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PropKey { public Guid FormatId; public int PropertyId; }
+
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
+    struct PropVariant { [FieldOffset(0)] public ushort VarType; [FieldOffset(8)] public IntPtr Pointer; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct KsPropertyRequest { public Guid Set; public uint Id; public uint Flags; }
+
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+    class MMDeviceEnumeratorCom { }
+
+    [ComImport, Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9")]
+    class PolicyConfigClientCom { }
+
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceEnumerator
+    {
+        [PreserveSig] int EnumAudioEndpoints(int dataFlow, uint stateMask, out IMMDeviceCollection devices);
+        [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice device);
+        [PreserveSig] int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IMMDevice device);
+        [PreserveSig] int RegisterEndpointNotificationCallback(IntPtr client);
+        [PreserveSig] int UnregisterEndpointNotificationCallback(IntPtr client);
+    }
+
+    [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceCollection
+    {
+        [PreserveSig] int GetCount(out uint count);
+        [PreserveSig] int Item(uint index, out IMMDevice device);
+    }
+
+    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDevice
+    {
+        [PreserveSig] int Activate(ref Guid iid, uint clsCtx, IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object instance);
+        [PreserveSig] int OpenPropertyStore(uint access, out IPropertyStore properties);
+        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+        [PreserveSig] int GetState(out uint state);
+    }
+
+    [ComImport, Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore
+    {
+        [PreserveSig] int GetCount(out uint count);
+        [PreserveSig] int GetAt(uint index, out PropKey key);
+        [PreserveSig] int GetValue(ref PropKey key, out PropVariant value);
+        [PreserveSig] int SetValue(ref PropKey key, ref PropVariant value);
+        [PreserveSig] int Commit();
+    }
+
+    [ComImport, Guid("2A07407E-6497-4A18-9787-32F79BD0D98F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDeviceTopology
+    {
+        [PreserveSig] int GetConnectorCount(out uint count);
+        [PreserveSig] int GetConnector(uint index, out IConnector connector);
+        [PreserveSig] int GetSubunitCount(out uint count);
+        [PreserveSig] int GetSubunit(uint index, out IntPtr subunit);
+        [PreserveSig] int GetPartById(uint id, out IntPtr part);
+        [PreserveSig] int GetDeviceId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+        [PreserveSig] int GetSignalPath(IntPtr from, IntPtr to, int rejectMixedPaths, out IntPtr parts);
+    }
+
+    [ComImport, Guid("9c2c4058-23f5-41de-877a-df3af236a09e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IConnector
+    {
+        [PreserveSig] int GetConnectorType(out int type);
+        [PreserveSig] int GetDataFlow(out int flow);
+        [PreserveSig] int ConnectTo(IntPtr other);
+        [PreserveSig] int Disconnect();
+        [PreserveSig] int IsConnected(out int connected);
+        [PreserveSig] int GetConnectedTo(out IntPtr other);
+        [PreserveSig] int GetConnectorIdConnectedTo([MarshalAs(UnmanagedType.LPWStr)] out string id);
+        [PreserveSig] int GetDeviceIdConnectedTo([MarshalAs(UnmanagedType.LPWStr)] out string id);
+    }
+
+    [ComImport, Guid("28F54685-06FD-11D2-B27A-00A0C9223196"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IKsControl
+    {
+        [PreserveSig] int KsProperty(ref KsPropertyRequest property, uint propertyLength, IntPtr data, uint dataLength, out uint bytesReturned);
+        [PreserveSig] int KsMethod(IntPtr method, uint methodLength, IntPtr data, uint dataLength, out uint bytesReturned);
+        [PreserveSig] int KsEvent(IntPtr evt, uint eventLength, IntPtr data, uint dataLength, out uint bytesReturned);
+    }
+
+    // Only SetDefaultEndpoint is used; the methods before it are declared to keep the vtable order.
+    [ComImport, Guid("f8679f50-850a-41cf-9c72-430f290290c8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPolicyConfig
+    {
+        [PreserveSig] int GetMixFormat(IntPtr a, IntPtr b);
+        [PreserveSig] int GetDeviceFormat(IntPtr a, int b, IntPtr c);
+        [PreserveSig] int ResetDeviceFormat(IntPtr a);
+        [PreserveSig] int SetDeviceFormat(IntPtr a, IntPtr b, IntPtr c);
+        [PreserveSig] int GetProcessingPeriod(IntPtr a, int b, IntPtr c, IntPtr d);
+        [PreserveSig] int SetProcessingPeriod(IntPtr a, IntPtr b);
+        [PreserveSig] int GetShareMode(IntPtr a, IntPtr b);
+        [PreserveSig] int SetShareMode(IntPtr a, IntPtr b);
+        [PreserveSig] int GetPropertyValue(IntPtr a, int b, IntPtr c, IntPtr d);
+        [PreserveSig] int SetPropertyValue(IntPtr a, int b, IntPtr c, IntPtr d);
+        [PreserveSig] int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string deviceId, int role);
+        [PreserveSig] int SetEndpointVisibility(IntPtr a, int b);
+    }
+
+    static class PcAudio
+    {
+        const int Render = 0, StateActive = 1, StateMaskAll = 0xF;
+        const uint ClsCtxAll = 0x17, ReconnectId = 0, DisconnectId = 1, KsTypeGet = 1;
+        static readonly Guid TopologyIid = new Guid("2A07407E-6497-4A18-9787-32F79BD0D98F");
+        static readonly Guid KsControlIid = new Guid("28F54685-06FD-11D2-B27A-00A0C9223196");
+        static readonly Guid BtAudioSet = new Guid("7FA06C40-B8F6-4C7E-8556-E8C33A12E54D");
+        static readonly Guid FriendlyNameFmt = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0");
+        // The outputs that were the default before connecting, put back on disconnect (one line per role).
+        static readonly string RestorePath = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "pc-audio-restore.txt");
+
+        [DllImport("ole32.dll")] static extern int PropVariantClear(ref PropVariant pvar);
+
+        static IMMDeviceEnumerator Enumerator() { return (IMMDeviceEnumerator)new MMDeviceEnumeratorCom(); }
+
+        static string FriendlyName(IMMDevice d)
+        {
+            IPropertyStore props;
+            if (d.OpenPropertyStore(0, out props) != 0 || props == null) return "";
+            var key = new PropKey { FormatId = FriendlyNameFmt, PropertyId = 14 };
+            PropVariant v;
+            if (props.GetValue(ref key, out v) != 0) return "";
+            string s = v.VarType == 31 ? Marshal.PtrToStringUni(v.Pointer) : ""; // VT_LPWSTR
+            PropVariantClear(ref v);
+            return s ?? "";
+        }
+
+        // The driver device an audio output is wired to (for Bluetooth outputs, the Bluetooth audio driver).
+        static string ConnectedDeviceId(IMMDevice d)
+        {
+            object o;
+            Guid iid = TopologyIid;
+            if (d.Activate(ref iid, ClsCtxAll, IntPtr.Zero, out o) != 0 || o == null) return null;
+            var topology = (IDeviceTopology)o;
+            uint n;
+            IConnector c;
+            string id;
+            if (topology.GetConnectorCount(out n) != 0 || n == 0) return null;
+            if (topology.GetConnector(0, out c) != 0 || c == null) return null;
+            if (c.GetDeviceIdConnectedTo(out id) != 0) return null;
+            return id;
+        }
+
+        static bool IsBluetooth(string driverId)
+        {
+            return driverId != null && driverId.IndexOf("BTH", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        static string DefaultId(IMMDeviceEnumerator en, int role)
+        {
+            IMMDevice d;
+            string id;
+            if (en.GetDefaultAudioEndpoint(Render, role, out d) != 0 || d == null) return null;
+            return d.GetId(out id) == 0 ? id : null;
+        }
+
+        static uint State(IMMDeviceEnumerator en, string id)
+        {
+            IMMDevice d;
+            uint s;
+            if (en.GetDevice(id, out d) != 0 || d == null) return 0;
+            return d.GetState(out s) == 0 ? s : 0;
+        }
+
+        static IEnumerable<IMMDevice> RenderDevices(IMMDeviceEnumerator en)
+        {
+            IMMDeviceCollection col;
+            uint count;
+            if (en.EnumAudioEndpoints(Render, StateMaskAll, out col) != 0 || col == null) yield break;
+            if (col.GetCount(out count) != 0) yield break;
+            for (uint i = 0; i < count; i++)
+            {
+                IMMDevice d;
+                if (col.Item(i, out d) == 0 && d != null) yield return d;
+            }
+        }
+
+        // Bluetooth audio outputs of Sonos speakers that are paired with this PC.
+        public static List<PcAudioInfo> FindSonos()
+        {
+            var list = new List<PcAudioInfo>();
+            IMMDeviceEnumerator en = Enumerator();
+            string def = DefaultId(en, 1);
+            foreach (IMMDevice d in RenderDevices(en))
+            {
+                string name = FriendlyName(d);
+                if (name.IndexOf("SONOS", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                string driver = ConnectedDeviceId(d);
+                if (!IsBluetooth(driver)) continue;
+                string id;
+                uint state;
+                d.GetId(out id);
+                d.GetState(out state);
+                list.Add(new PcAudioInfo { EndpointId = id, Name = name, DriverId = driver, Connected = state == StateActive, IsDefault = id == def });
+            }
+            return list;
+        }
+
+        // Matches by hardware address: a Sonos ID is "RINCON_<address>01400", and the Bluetooth driver's ID
+        // contains the same address. Falls back to the name Windows gives a paired Sonos:
+        // "<Room> (SONOS xxxx)", with the output called "Speakers (<Room> (SONOS xxxx))".
+        public static void Attach(SonosState st)
+        {
+            List<PcAudioInfo> outputs = FindSonos();
+            foreach (Group g in st.Groups)
+            {
+                foreach (Speaker m in g.Members)
+                {
+                    string address = m.Uuid.StartsWith("RINCON_") && m.Uuid.Length >= 19 ? m.Uuid.Substring(7, 12) : null;
+                    PcAudioInfo pa = outputs.FirstOrDefault(o =>
+                        address != null && o.DriverId.IndexOf(address, StringComparison.OrdinalIgnoreCase) >= 0) ??
+                        outputs.FirstOrDefault(o =>
+                        o.Name.IndexOf("(" + m.Name + " (SONOS", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        o.Name.StartsWith(m.Name + " (SONOS", StringComparison.OrdinalIgnoreCase));
+                    if (pa == null) continue;
+                    st.PcAudio[m.Uuid] = pa;
+                    if (pa.Connected && m.Uuid == g.Coordinator.Uuid) g.PcAudio = true;
+                }
+            }
+        }
+
+        public static bool IsConnected(string endpointId) { return State(Enumerator(), endpointId) == StateActive; }
+
+        public static void Connect(string endpointId)
+        {
+            IMMDeviceEnumerator en = Enumerator();
+            string[] previous = new[] { 0, 1, 2 }.Select(role => DefaultId(en, role) ?? "").ToArray();
+            if (!previous.Contains(endpointId)) File.WriteAllLines(RestorePath, previous);
+
+            if (State(en, endpointId) != StateActive)
+            {
+                SendBluetoothRequest(en, endpointId, ReconnectId);
+                var sw = Stopwatch.StartNew();
+                while (State(en, endpointId) != StateActive)
+                {
+                    if (sw.ElapsedMilliseconds > 15000)
+                        throw new Exception("The speaker didn't connect over Bluetooth. Is it switched on and not connected to another device?");
+                    Thread.Sleep(250);
+                }
+            }
+            SetDefault(endpointId);
+        }
+
+        public static void Disconnect(string endpointId)
+        {
+            IMMDeviceEnumerator en = Enumerator();
+            if (File.Exists(RestorePath))
+            {
+                string[] previous = File.ReadAllLines(RestorePath);
+                var policy = (IPolicyConfig)new PolicyConfigClientCom();
+                for (int role = 0; role < 3 && role < previous.Length; role++)
+                {
+                    string id = previous[role];
+                    if (id.Length > 0 && id != endpointId && State(en, id) == StateActive) policy.SetDefaultEndpoint(id, role);
+                }
+                try { File.Delete(RestorePath); } catch { }
+            }
+            SendBluetoothRequest(en, endpointId, DisconnectId);
+            var sw = Stopwatch.StartNew();
+            while (State(en, endpointId) == StateActive && sw.ElapsedMilliseconds < 5000) Thread.Sleep(200);
+        }
+
+        static void SetDefault(string endpointId)
+        {
+            var policy = (IPolicyConfig)new PolicyConfigClientCom();
+            for (int role = 0; role < 3; role++) policy.SetDefaultEndpoint(endpointId, role); // console, multimedia, communications
+        }
+
+        static void SendBluetoothRequest(IMMDeviceEnumerator en, string endpointId, uint request)
+        {
+            IMMDevice output, driver;
+            if (en.GetDevice(endpointId, out output) != 0 || output == null) throw new Exception("Couldn't find the speaker's audio output.");
+            string driverId = ConnectedDeviceId(output);
+            if (!IsBluetooth(driverId)) throw new Exception("That audio output isn't a Bluetooth speaker.");
+            if (en.GetDevice(driverId, out driver) != 0 || driver == null) throw new Exception("Couldn't open the Bluetooth audio driver.");
+            object o;
+            Guid iid = KsControlIid;
+            if (driver.Activate(ref iid, ClsCtxAll, IntPtr.Zero, out o) != 0 || o == null) throw new Exception("Couldn't talk to the Bluetooth audio driver.");
+            var request_ = new KsPropertyRequest { Set = BtAudioSet, Id = request, Flags = KsTypeGet };
+            uint returned;
+            // The result code isn't reliable for these one-shot requests; callers check the device state instead.
+            ((IKsControl)o).KsProperty(ref request_, (uint)Marshal.SizeOf(typeof(KsPropertyRequest)), IntPtr.Zero, 0, out returned);
+        }
+
+        // Diagnostics: every audio output with its state and driver, read-only.
+        public static string Describe()
+        {
+            var sb = new StringBuilder();
+            IMMDeviceEnumerator en = Enumerator();
+            sb.AppendLine("default (multimedia): " + DefaultId(en, 1));
+            foreach (IMMDevice d in RenderDevices(en))
+            {
+                string id;
+                uint state;
+                d.GetId(out id);
+                d.GetState(out state);
+                string driver = ConnectedDeviceId(d);
+                sb.AppendLine(FriendlyName(d) + " | state=" + state + " | bluetooth=" + IsBluetooth(driver) + " | id=" + id + " | driver=" + driver);
+            }
+            return sb.ToString();
+        }
+    }
+
     // ================================================================== custom controls
 
     class Card : Panel
@@ -722,6 +1052,8 @@ namespace SonosTray
     {
         public string Glyph = "", Caption = "";
         public bool Primary, Bordered;
+        public bool Static; // just an icon: no hover, no hand cursor
+        public Color GlyphColor = Color.Empty;
         public Font CaptionFont;
         public Color CaptionColor = Color.Empty;
         public Font GlyphFont;
@@ -743,14 +1075,15 @@ namespace SonosTray
 
         public void SetCaption(string caption) { Caption = caption; Invalidate(); }
 
-        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseEnter(EventArgs e) { hover = !Static; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { hover = false; down = false; Invalidate(); base.OnMouseLeave(e); }
-        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) { down = true; Invalidate(); } base.OnMouseDown(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left && !Static) { down = true; Invalidate(); } base.OnMouseDown(e); }
         protected override void OnMouseUp(MouseEventArgs e) { down = false; Invalidate(); base.OnMouseUp(e); }
-        protected override void OnEnabledChanged(EventArgs e) { Cursor = Enabled ? Cursors.Hand : Cursors.Default; Invalidate(); base.OnEnabledChanged(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Cursor = Enabled && !Static ? Cursors.Hand : Cursors.Default; Invalidate(); base.OnEnabledChanged(e); }
 
         protected override void OnPaint(PaintEventArgs e)
         {
+            if (Static && Cursor != Cursors.Default) Cursor = Cursors.Default;
             Graphics g = e.Graphics;
             g.Clear(BackColor);
             g.SmoothingMode = SmoothingMode.AntiAlias;
@@ -769,7 +1102,7 @@ namespace SonosTray
                 using (var pen = new Pen(Theme.ControlBorder))
                     g.DrawPath(pen, p);
 
-            Color fg = !Enabled ? Theme.Disabled : Primary ? Theme.OnAccent : Theme.Text;
+            Color fg = !Enabled ? Theme.Disabled : Primary ? Theme.OnAccent : !GlyphColor.IsEmpty ? GlyphColor : Theme.Text;
             Font gf = GlyphFont ?? Theme.FIcon;
             if (Caption.Length == 0)
             {
@@ -786,6 +1119,55 @@ namespace SonosTray
             Color back = fill.IsEmpty ? BackColor : fill;
             if (Glyph.Length > 0) Ui.DrawGlyph(g, Glyph, Theme.FIconSmall, new Rectangle(x, 0, gs.Width, Height), Enabled && !Primary ? Theme.Sub : fg);
             TextRenderer.DrawText(g, Caption, cf, new Rectangle(x + gs.Width + gap, 0, cs.Width + 2, Height), cc, back, Ui.Center);
+        }
+    }
+
+    // Windows 11 style on/off switch.
+    class ToggleSwitch : Control
+    {
+        bool on, hover;
+
+        public ToggleSwitch()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            SetStyle(ControlStyles.Selectable, false);
+            Cursor = Cursors.Hand;
+        }
+
+        public bool On
+        {
+            get { return on; }
+            set { if (on != value) { on = value; Invalidate(); } }
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Cursor = Enabled ? Cursors.Hand : Cursors.Default; Invalidate(); base.OnEnabledChanged(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(BackColor);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var r = new RectangleF(0.5f, 0.5f, Width - 1, Height - 1);
+            float rad = r.Height / 2, cy = Height / 2f;
+            if (on)
+            {
+                Color fill = !Enabled ? Ui.Mix(Theme.Accent, Theme.Card, 0.5f) : hover ? Ui.Mix(Theme.Accent, Theme.Text, 0.1f) : Theme.Accent;
+                Ui.FillRounded(g, fill, r, rad);
+                float kr = (Height - Ui.Px(9)) / 2f, cx = Width - Height / 2f;
+                using (var b = new SolidBrush(Theme.OnAccent)) g.FillEllipse(b, cx - kr, cy - kr, kr * 2, kr * 2);
+            }
+            else
+            {
+                Color line = Enabled ? Theme.Sub : Theme.Disabled;
+                if (hover && Enabled) Ui.FillRounded(g, Theme.Hover, r, rad);
+                using (GraphicsPath p = Ui.Rounded(r, rad))
+                using (var pen = new Pen(line))
+                    g.DrawPath(pen, p);
+                float kr = (Height - Ui.Px(11)) / 2f, cx = Height / 2f;
+                using (var b = new SolidBrush(line)) g.FillEllipse(b, cx - kr, cy - kr, kr * 2, kr * 2);
+            }
         }
     }
 
@@ -1017,6 +1399,15 @@ namespace SonosTray
         public string Key { get { return Kind + "|" + Ip; } }
     }
 
+    class PcAudioView
+    {
+        public string EndpointId, SpeakerUuid, SpeakerName;
+        public bool Named, Connected, Busy;
+        public ToggleSwitch Toggle;
+        public Label Label;
+        public GlyphButton Icon;
+    }
+
     class GroupView
     {
         public string CoordUuid, CoordIp, ArtUrl = "", Source = "none";
@@ -1034,6 +1425,7 @@ namespace SonosTray
         readonly TrayApp app;
         readonly List<SliderRow> rows = new List<SliderRow>();
         readonly List<GroupView> views = new List<GroupView>();
+        readonly List<PcAudioView> pcViews = new List<PcAudioView>();
         readonly Dictionary<string, SliderRow> pending = new Dictionary<string, SliderRow>();
         readonly System.Windows.Forms.Timer animTimer;
         Label subtitle;
@@ -1214,6 +1606,7 @@ namespace SonosTray
             foreach (Control c in Controls.Cast<Control>().ToList()) { Controls.Remove(c); c.Dispose(); }
             rows.Clear();
             views.Clear();
+            pcViews.Clear();
             pending.Clear();
             BackColor = Theme.Bg;
 
@@ -1242,7 +1635,7 @@ namespace SonosTray
             {
                 foreach (Group g in st.Groups)
                 {
-                    Card card = BuildCard(g, inner);
+                    Card card = BuildCard(g, inner, st);
                     card.Location = new Point(pad, y);
                     Controls.Add(card);
                     y += card.Height + Ui.Px(8);
@@ -1279,7 +1672,7 @@ namespace SonosTray
             suppress = false;
         }
 
-        Card BuildCard(Group g, int w)
+        Card BuildCard(Group g, int w, SonosState st)
         {
             var card = new Card { Width = w };
             Color back = Theme.Card;
@@ -1338,8 +1731,69 @@ namespace SonosTray
                 AddSliderRow(card, null, "speaker", m.Ip, g.Coordinator.Ip, m.Volume, m.Muted, ref y, w);
             }
 
+            // "PC audio" switch for each speaker in this card that is paired with the PC over Bluetooth.
+            foreach (Speaker m in g.Members)
+            {
+                PcAudioInfo pa;
+                if (st.PcAudio.TryGetValue(m.Uuid, out pa)) AddPcAudioRow(card, m, pa, g.Members.Count > 1, ref y, w);
+            }
+
             card.Height = y + Ui.Px(8);
             return card;
+        }
+
+        void AddPcAudioRow(Card card, Speaker m, PcAudioInfo pa, bool named, ref int y, int w)
+        {
+            Color back = Theme.Card;
+            int pad = Ui.Px(14), h = Ui.Px(36);
+            card.Controls.Add(new Panel { BackColor = Theme.Dark ? Theme.Bg : Theme.CardBorder, Bounds = new Rectangle(pad, y + Ui.Px(5), w - 2 * pad, 1) });
+            y += Ui.Px(8);
+
+            var v = new PcAudioView { EndpointId = pa.EndpointId, SpeakerUuid = m.Uuid, SpeakerName = m.Name, Named = named };
+            v.Icon = new GlyphButton { Glyph = Glyphs.Bluetooth, GlyphFont = Theme.FIconSmall, Static = true, BackColor = back, Bounds = new Rectangle(pad - Ui.Px(8), y, Ui.Px(34), h) };
+            int tw = Ui.Px(40), th = Ui.Px(20), lx = pad + Ui.Px(30);
+            v.Toggle = new ToggleSwitch { BackColor = back, Bounds = new Rectangle(w - pad - tw, y + (h - th) / 2, tw, th) };
+            v.Label = MakeLabel("", Theme.FSmall, Theme.Sub, back, new Rectangle(lx, y, w - pad - tw - Ui.Px(8) - lx, h));
+            v.Toggle.Click += delegate { TogglePcAudio(v); };
+            card.Controls.Add(v.Icon);
+            card.Controls.Add(v.Label);
+            card.Controls.Add(v.Toggle);
+            pcViews.Add(v);
+            ShowPcAudio(v, pa.Connected);
+            y += h;
+        }
+
+        void ShowPcAudio(PcAudioView v, bool connected)
+        {
+            v.Connected = connected;
+            if (v.Busy) return;
+            v.Toggle.On = connected;
+            string where = v.Named ? " on " + v.SpeakerName : "";
+            v.Label.Text = connected ? "PC audio is playing" + where : "Play PC audio" + where;
+            v.Label.ForeColor = connected ? Theme.Text : Theme.Sub;
+            v.Icon.GlyphColor = connected ? Theme.Accent : Theme.Sub;
+            v.Icon.Invalidate();
+        }
+
+        void TogglePcAudio(PcAudioView v)
+        {
+            if (app == null || v.Busy) return;
+            bool connect = !v.Connected;
+            v.Busy = true;
+            v.Toggle.On = connect;
+            v.Toggle.Enabled = false;
+            v.Label.Text = connect ? "Connecting over Bluetooth…" : "Disconnecting…";
+            app.SetPcAudio(v.EndpointId, connect);
+        }
+
+        public void PcAudioDone(string endpointId, bool connected)
+        {
+            foreach (PcAudioView v in pcViews.Where(x => x.EndpointId == endpointId))
+            {
+                v.Busy = false;
+                v.Toggle.Enabled = true;
+                ShowPcAudio(v, connected);
+            }
         }
 
         void AddSliderRow(Card card, string label, string kind, string ip, string coordIp, int volume, bool muted, ref int y, int w)
@@ -1486,23 +1940,26 @@ namespace SonosTray
 
         void ApplyNowPlaying(GroupView v, Group g, bool force)
         {
-            if (v.Title.Text != g.Title) v.Title.Text = g.Title;
-            if (v.Subtitle.Text != g.Subtitle) v.Subtitle.Text = g.Subtitle;
-            v.ArtUrl = g.ArtUrl;
-            v.Source = g.Source;
-            v.Art.Set(Art.Get(g.ArtUrl), g.Source == "tv" ? Glyphs.Tv : Glyphs.Music);
-            v.Play.Enabled = g.CanPlayPause;
-            v.Prev.Enabled = v.Next.Enabled = g.CanSkip;
+            // While the speaker plays this PC's sound over Bluetooth, say so instead of the last Sonos track.
+            string title = g.PcAudio ? "PC audio" : g.Title;
+            string sub = g.PcAudio ? "Playing from this PC over Bluetooth" : g.Subtitle;
+            if (v.Title.Text != title) v.Title.Text = title;
+            if (v.Subtitle.Text != sub) v.Subtitle.Text = sub;
+            v.ArtUrl = g.PcAudio ? "" : g.ArtUrl;
+            v.Source = g.PcAudio ? "pc" : g.Source;
+            v.Art.Set(Art.Get(v.ArtUrl), Glyphs.ForSource(v.Source));
+            v.Play.Enabled = !g.PcAudio && g.CanPlayPause;
+            v.Prev.Enabled = v.Next.Enabled = !g.PcAudio && g.CanSkip;
             if (force || (DateTime.Now - v.PlayTouched).TotalMilliseconds > 2500)
             {
                 v.Playing = g.IsPlaying;
-                v.Play.SetGlyph(v.Playing && g.CanPlayPause ? Glyphs.Pause : Glyphs.Play);
+                v.Play.SetGlyph(v.Playing && v.Play.Enabled ? Glyphs.Pause : Glyphs.Play);
             }
         }
 
         public void RefreshArt()
         {
-            foreach (GroupView v in views) v.Art.Set(Art.Get(v.ArtUrl), v.Source == "tv" ? Glyphs.Tv : Glyphs.Music);
+            foreach (GroupView v in views) v.Art.Set(Art.Get(v.ArtUrl), Glyphs.ForSource(v.Source));
         }
 
         void UpdateValues(SonosState st)
@@ -1512,6 +1969,11 @@ namespace SonosTray
             {
                 Group g = st.Groups.FirstOrDefault(x => x.Coordinator.Uuid == v.CoordUuid);
                 if (g != null) ApplyNowPlaying(v, g, false);
+            }
+            foreach (PcAudioView v in pcViews)
+            {
+                PcAudioInfo pa;
+                if (st.PcAudio.TryGetValue(v.SpeakerUuid, out pa)) ShowPcAudio(v, pa.Connected);
             }
             var volumes = new Dictionary<string, int>();
             var mutes = new Dictionary<string, bool>();
@@ -1726,6 +2188,30 @@ namespace SonosTray
             });
         }
 
+        // Bluetooth connect/disconnect can take several seconds, so it runs on its own thread
+        // rather than holding up speaker commands.
+        public void SetPcAudio(string endpointId, bool connect)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string error = null;
+                try
+                {
+                    if (connect) PcAudio.Connect(endpointId);
+                    else PcAudio.Disconnect(endpointId);
+                }
+                catch (Exception ex) { error = ex.Message; }
+                bool connected = false;
+                try { connected = PcAudio.IsConnected(endpointId); } catch { }
+                RunOnUi(() =>
+                {
+                    popup.PcAudioDone(endpointId, connected);
+                    if (error != null) ShowError(error);
+                });
+                RequestRefresh();
+            });
+        }
+
         public void RequestRefresh()
         {
             if (refreshQueued) return;
@@ -1733,7 +2219,11 @@ namespace SonosTray
             worker.Post(() =>
             {
                 SonosState s = null;
-                try { s = Sonos.FetchFull(); }
+                try
+                {
+                    s = Sonos.FetchFull();
+                    try { PcAudio.Attach(s); } catch { } // Bluetooth info is a bonus; never block the refresh on it
+                }
                 finally { refreshQueued = false; }
                 RunOnUi(() => Apply(s));
                 foreach (Group g in s.Groups)
@@ -1811,6 +2301,18 @@ namespace SonosTray
 
             if (args.Length >= 1 && args[0] == "--enable-startup") { Startup.Set(true); return; }
             if (args.Length >= 1 && args[0] == "--install") { Install(); return; }
+            if (args.Length >= 2 && args[0] == "--audio-info")
+            {
+                string info;
+                try
+                {
+                    info = PcAudio.Describe() + "\r\nSonos Bluetooth outputs:\r\n" +
+                           string.Join("\r\n", PcAudio.FindSonos().Select(p => p.Name + " | connected=" + p.Connected + " | default=" + p.IsDefault));
+                }
+                catch (Exception ex) { info = ex.ToString(); }
+                File.WriteAllText(args[1], info);
+                return;
+            }
             if (args.Length >= 2 && args[0] == "--render")
             {
                 Theme.Load(args.Length >= 3 ? (bool?)(args[2] != "light") : null);
@@ -1887,6 +2389,7 @@ namespace SonosTray
         {
             var sw = Stopwatch.StartNew();
             SonosState st = Sonos.FetchFull();
+            try { PcAudio.Attach(st); } catch { }
             long fetchMs = sw.ElapsedMilliseconds;
 
             int pendingArt = 0;
