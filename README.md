@@ -1,9 +1,5 @@
 # Sonos Tray
 
-A small Windows tray app for controlling Sonos speakers: now playing, volume, mute and linking, one click from the taskbar.
-
-It is a single ~80 KB executable built from one C# file with the compiler that already ships with Windows, so there's nothing to install to build it. It talks to the speakers directly on your local network, with no Sonos account and no cloud.
-
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/panel-dark.png">
@@ -16,6 +12,10 @@ It is a single ~80 KB executable built from one C# file with the compiler that a
 </p>
 
 <p align="center"><sub>Separate speakers (left) and the same speakers linked (right). The panel follows Windows' light or dark mode; these images follow your GitHub theme.</sub></p>
+
+A small Windows tray app for controlling Sonos speakers: now playing, volume, mute and linking, one click from the taskbar.
+
+It is a single ~80 KB executable built from one C# file with the compiler that already ships with Windows, so there's nothing to install to build it. It talks to the speakers directly on your local network, with no Sonos account and no cloud.
 
 ## Features
 
