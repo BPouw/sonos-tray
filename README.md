@@ -7,11 +7,11 @@ It is a single ~80 KB executable built from one C# file with the compiler that a
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/panel-dark.png">
-    <img src="docs/screenshots/panel-light.png" width="396" alt="Sonos Tray panel with three separate speakers: Kitchen playing music with album art, Living Room playing TV sound, and Office with paused radio and a Play PC audio switch">
+    <img src="docs/screenshots/panel-light.png" width="396" alt="Sonos Tray panel with three separate speakers: Kitchen playing Iron Lung by King Gizzard & The Lizard Wizard with its album cover, Living Room playing TV sound, and Office with paused radio and a Play PC audio switch">
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/panel-linked-dark.png">
-    <img src="docs/screenshots/panel-linked-light.png" width="396" alt="Sonos Tray panel with the three speakers linked: one group volume slider, a slider per speaker, and a Match volumes button">
+    <img src="docs/screenshots/panel-linked-light.png" width="396" alt="Sonos Tray panel with the three speakers linked and playing Iron Lung: one group volume slider, a slider per speaker, and a Match volumes button">
   </picture>
 </p>
 
