@@ -4,6 +4,19 @@ A small Windows tray app for controlling Sonos speakers: now playing, volume, mu
 
 It is a single ~80 KB executable built from one C# file with the compiler that already ships with Windows, so there's nothing to install to build it. It talks to the speakers directly on your local network, with no Sonos account and no cloud.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/panel-dark.png">
+    <img src="docs/screenshots/panel-light.png" width="396" alt="Sonos Tray panel with three separate speakers: Kitchen playing music with album art, Living Room playing TV sound, and Office with paused radio and a Play PC audio switch">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/panel-linked-dark.png">
+    <img src="docs/screenshots/panel-linked-light.png" width="396" alt="Sonos Tray panel with the three speakers linked: one group volume slider, a slider per speaker, and a Match volumes button">
+  </picture>
+</p>
+
+<p align="center"><sub>Separate speakers (left) and the same speakers linked (right). The panel follows Windows' light or dark mode; these images follow your GitHub theme.</sub></p>
+
 ## Features
 
 - **Tray panel** (left-click the icon). Opens instantly from the last known state, then updates within a moment. While it's open, it refreshes every 2 s.
